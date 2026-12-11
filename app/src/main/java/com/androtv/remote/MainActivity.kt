@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -27,12 +28,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -41,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
 
 private val Mint = Color(0xFFA5E1CA)
 private val Panel = Color(0xFF202A2A)
@@ -81,8 +91,8 @@ private val playback = TvKey("Play or pause", 85, Icons.Default.PlayArrow)
 
 @Composable
 private fun RemoteScreen(context: Context, closeRemote: () -> Unit) {
-    val prefs = remember { context.getSharedPreferences("tvs", Context.MODE_PRIVATE) }
-    val remote = remember { AndroidTv() }
+    val prefs = remember { context.getSharedPreferences("tvs-v3", Context.MODE_PRIVATE) }
+    val remote = remember { AndroidTv(context) }
     val scope = rememberCoroutineScope()
     var saved by remember { mutableStateOf(prefs.all.keys.sorted()) }
     var host by remember { mutableStateOf("") }
@@ -98,7 +108,7 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit) {
     var operation by remember { mutableStateOf<Job?>(null) }
     val keys = remember { Channel<Int>(capacity = 32) }
 
-    fun connect(address: String, pin: ByteArray) {
+    fun connect(address: String, pin: ByteArray, tls12Only: Boolean) {
         ready = false
         busy = true
         status = "Connecting…"
@@ -106,7 +116,7 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit) {
         operation = scope.launch {
             var connection: AndroidTv.Session? = null
             try {
-                withContext(Dispatchers.IO) { connection = remote.connect(address, pin) }
+                withContext(Dispatchers.IO) { connection = remote.connect(address, pin, tls12Only) }
                 val connected = checkNotNull(connection)
                 session = connected
                 withContext(Dispatchers.IO) {
@@ -152,7 +162,10 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit) {
             error = null
             val existing = prefs.getString(address, null)
             if (!pairAgain && existing != null) {
-                connect(address, Base64.decode(existing, Base64.NO_WRAP))
+                connect(
+                    address, Base64.decode(existing.removePrefix("tls12:"), Base64.NO_WRAP),
+                    tls12Only = existing.startsWith("tls12:")
+                )
             } else {
                 busy = true
                 status = "Waiting for TV…"
@@ -170,7 +183,14 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit) {
                     android.util.Log.w("UniversalTvRemote", "Pairing failed before PIN entry", exception)
                     error = when (exception) {
                         is AndroidTv.PairingProtocolException -> exception.message
-                        is javax.net.ssl.SSLException -> "Secure connection to the TV failed (TLS)."
+                        is javax.net.ssl.SSLException -> {
+                            val reason = generateSequence<Throwable>(exception) { it.cause }
+                                .take(6).mapNotNull { failure ->
+                                    failure.message?.lineSequence()?.lastOrNull { it.isNotBlank() }
+                                }.lastOrNull()?.take(220)
+                            if (reason.isNullOrBlank()) "Secure connection to the TV failed (TLS)."
+                            else "TV secure connection failed: $reason"
+                        }
                         is java.net.SocketTimeoutException -> "TV pairing timed out. Keep the TV awake and retry."
                         is java.net.ConnectException, is java.net.NoRouteToHostException ->
                             "Could not reach the TV pairing service on port 6467."
@@ -319,54 +339,99 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit) {
         }
     }
 
-    if (picker) DevicePicker(context, saved, onClose = { picker = false }, onSelect = ::select)
+    if (picker) DevicePicker(
+        context, saved, activeHost = host.takeIf { ready }, activeLabel = label,
+        onClose = { picker = false }, onSelect = ::select
+    )
 
     pairing?.let { pending ->
         fun dismiss() {
             if (busy) return
-            pending.close()
             pairing = null
             status = "Disconnected"
+            scope.launch(Dispatchers.IO) { runCatching { pending.close() } }
+        }
+        val validCode = code.matches(Regex("[0-9A-F]{6}"))
+        fun submitCode() {
+            if (busy || !validCode) return
+            busy = true
+            error = null
+            operation = scope.launch {
+                try {
+                    val pin = withContext(Dispatchers.IO) {
+                        val confirmed = pending.confirm(code)
+                        // The TV can close its pairing socket after acknowledging the PIN.
+                        runCatching { pending.close() }
+                        confirmed
+                    }
+                    pairing = null
+                    val encodedPin = Base64.encodeToString(pin, Base64.NO_WRAP)
+                    val savedPin = if (pending.tls12Only) "tls12:$encodedPin" else encodedPin
+                    prefs.edit().putString(host, savedPin).apply()
+                    saved = prefs.all.keys.sorted()
+                    connect(host, pin, pending.tls12Only)
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: IllegalArgumentException) {
+                    busy = false
+                    error = exception.message
+                } catch (exception: Exception) {
+                    android.util.Log.w("UniversalTvRemote", "TV PIN confirmation failed", exception)
+                    withContext(Dispatchers.IO) { runCatching { pending.close() } }
+                    pairing = null
+                    busy = false
+                    status = "Disconnected"
+                    error = when (exception) {
+                        is AndroidTv.PairingProtocolException -> exception.message
+                        is java.net.SocketTimeoutException -> "The TV did not answer the PIN. Select the TV for a new code."
+                        is java.io.EOFException -> "The TV closed pairing before confirming the PIN. Select the TV for a new code."
+                        is javax.net.ssl.SSLException -> "The secure session ended during PIN confirmation. Select the TV for a new code."
+                        else -> "PIN confirmation failed (${exception.javaClass.simpleName})."
+                    }
+                }
+            }
         }
         AlertDialog(
             onDismissRequest = ::dismiss,
             title = { Text("Pair your TV") },
             text = {
-                Column {
+                val focus = remember { FocusRequester() }
+                val keyboard = LocalSoftwareKeyboardController.current
+                val window = LocalWindowInfo.current
+                LaunchedEffect(pending, window) {
+                    snapshotFlow { window.isWindowFocused }.first { it }
+                    withFrameNanos { }
+                    focus.requestFocus()
+                    keyboard?.show()
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Enter the six characters shown on your TV.")
                     OutlinedTextField(
-                        value = code, onValueChange = { code = it.take(6) }, singleLine = true,
-                        enabled = !busy, label = { Text("TV code") }
+                        value = code,
+                        onValueChange = { value ->
+                            code = value.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }.take(6)
+                        },
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Characters,
+                            autoCorrectEnabled = false,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = {
+                            if (validCode && !busy) {
+                                keyboard?.hide()
+                                submitCode()
+                            }
+                        }),
+                        label = { Text("TV code") }
                     )
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
             confirmButton = {
-                TextButton(enabled = !busy && code.matches(Regex("[0-9a-fA-F]{6}")), onClick = {
-                    busy = true
-                    error = null
-                    operation = scope.launch {
-                        try {
-                            val pin = withContext(Dispatchers.IO) { pending.confirm(code) }
-                            pending.close()
-                            pairing = null
-                            prefs.edit().putString(host, Base64.encodeToString(pin, Base64.NO_WRAP)).apply()
-                            saved = prefs.all.keys.sorted()
-                            connect(host, pin)
-                        } catch (exception: CancellationException) {
-                            throw exception
-                        } catch (exception: IllegalArgumentException) {
-                            busy = false
-                            error = exception.message
-                        } catch (exception: Exception) {
-                            pending.close()
-                            pairing = null
-                            busy = false
-                            status = "Disconnected"
-                            error = "Pairing expired or was declined. Open Add TV and try again."
-                        }
-                    }
-                }) { Text("Pair") }
+                TextButton(enabled = !busy && validCode, onClick = ::submitCode) { Text("Pair") }
             },
             dismissButton = { TextButton(onClick = ::dismiss, enabled = !busy) { Text("Cancel") } }
         )
@@ -375,12 +440,20 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit) {
 
 @Suppress("DEPRECATION")
 @Composable
-private fun DevicePicker(context: Context, saved: List<String>, onClose: () -> Unit, onSelect: (String, String, Boolean) -> Unit) {
+private fun DevicePicker(
+    context: Context,
+    saved: List<String>,
+    activeHost: String?,
+    activeLabel: String,
+    onClose: () -> Unit,
+    onSelect: (String, String, Boolean) -> Unit
+) {
     val nsd = remember { context.getSystemService(NsdManager::class.java) }
     val scope = rememberCoroutineScope()
     var found by remember { mutableStateOf<Map<String, NsdServiceInfo>>(emptyMap()) }
     var address by remember { mutableStateOf("") }
     var resolving by remember { mutableStateOf(false) }
+    var resolvingName by remember { mutableStateOf<String?>(null) }
     var scanStatus by remember { mutableStateOf("Looking for Android TV and Google TV…") }
     DisposableEffect(nsd) {
         val listener = object : NsdManager.DiscoveryListener {
@@ -413,10 +486,24 @@ private fun DevicePicker(context: Context, saved: List<String>, onClose: () -> U
         onDismissRequest = onClose,
         title = { Text("Add TV") },
         text = {
-            Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
-                Text(scanStatus)
+            Column(
+                Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    if (found.isEmpty() || !scanStatus.startsWith("Looking")) scanStatus else "Nearby TVs",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 found.toSortedMap().forEach { (name, service) ->
-                    TextButton(enabled = !resolving, onClick = {
+                    TvDeviceCard(
+                        name = name,
+                        detail = "Android TV / Google TV",
+                        connected = activeHost != null && name == activeLabel,
+                        loading = resolving && resolvingName == name,
+                        enabled = !resolving,
+                        onClick = {
+                        resolvingName = name
                         resolving = true
                         try {
                             nsd.resolveService(service, object : NsdManager.ResolveListener {
@@ -437,7 +524,8 @@ private fun DevicePicker(context: Context, saved: List<String>, onClose: () -> U
                                         } else {
                                             info.host?.hostAddress
                                         }
-                                        if (resolved != null) onSelect(resolved, name, false)
+                                        if (resolved == activeHost && resolved != null) onClose()
+                                        else if (resolved != null) onSelect(resolved, name, false)
                                         else scanStatus = "TV address unavailable. Enter it manually."
                                     }
                                 }
@@ -446,17 +534,28 @@ private fun DevicePicker(context: Context, saved: List<String>, onClose: () -> U
                             resolving = false
                             scanStatus = "Could not resolve the TV. Enter its IP address."
                         }
-                    }) { Text(name) }
+                    })
                 }
                 if (saved.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Text("My TVs", style = MaterialTheme.typography.titleSmall)
                     saved.forEach { ip ->
-                        TextButton(enabled = !resolving, onClick = { onSelect(ip, ip, false) }) { Text(ip) }
+                        TvDeviceCard(
+                            name = if (activeHost == ip) activeLabel else ip,
+                            detail = "Paired device",
+                            connected = activeHost == ip,
+                            loading = false,
+                            enabled = !resolving,
+                            onClick = { if (activeHost == ip) onClose() else onSelect(ip, ip, false) }
+                        )
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                OutlinedTextField(address, { address = it }, singleLine = true, label = { Text("TV IPv4 address") })
+                HorizontalDivider(color = Color(0xFF465651))
+                OutlinedTextField(
+                    address, { address = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp), label = { Text("TV IPv4 address") }
+                )
                 if (validAddress && manual in saved) {
                     TextButton(enabled = !resolving, onClick = { onSelect(manual, manual, true) }) { Text("Pair again") }
                 }
@@ -467,6 +566,49 @@ private fun DevicePicker(context: Context, saved: List<String>, onClose: () -> U
         },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } }
     )
+}
+
+@Composable
+private fun TvDeviceCard(
+    name: String,
+    detail: String,
+    connected: Boolean,
+    loading: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = if (connected) Color(0xFF354B43) else Color(0xFF2B3633)
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(38.dp).background(Color(0xFF3E554C), RoundedCornerShape(11.dp)),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Default.Tv, contentDescription = null, tint = Mint, modifier = Modifier.size(21.dp)) }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (loading) "Connecting…" else if (connected) "Connected" else detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (connected) Mint else colors.onSurfaceVariant
+                )
+            }
+            when {
+                loading -> CircularProgressIndicator(Modifier.size(18.dp), color = Mint, strokeWidth = 2.dp)
+                connected -> Icon(Icons.Default.Check, contentDescription = null, tint = Mint)
+                else -> Icon(Icons.Default.KeyboardArrowRight, contentDescription = null, tint = colors.onSurfaceVariant)
+            }
+        }
+    }
 }
 
 @Composable
@@ -515,6 +657,9 @@ private fun RemoteButton(
     prominent: Boolean = false
 ) {
     val interactions = remember { MutableInteractionSource() }
+    val scope = rememberCoroutineScope()
+    val pulse = remember { Animatable(0f) }
+    var pulseJob by remember { mutableStateOf<Job?>(null) }
     val fill by animateColorAsState(
         targetValue = when {
             !enabled -> Panel
@@ -524,7 +669,22 @@ private fun RemoteButton(
         animationSpec = tween(180), label = "Remote control surface"
     )
     FilledTonalButton(
-        onClick = { press(key) }, enabled = enabled, modifier = modifier.pressFeedback(interactions, enabled),
+        onClick = {
+            press(key)
+            if (key == playback) {
+                pulseJob?.cancel()
+                pulseJob = scope.launch {
+                    pulse.snapTo(1f)
+                    pulse.animateTo(0f, tween(300))
+                }
+            }
+        },
+        enabled = enabled,
+        modifier = modifier.pressFeedback(interactions, enabled).graphicsLayer {
+            val scale = 1f + pulse.value * 0.07f
+            scaleX = scale
+            scaleY = scale
+        },
         interactionSource = interactions,
         shape = RoundedCornerShape(18.dp), contentPadding = PaddingValues(0.dp),
         colors = ButtonDefaults.filledTonalButtonColors(
@@ -532,7 +692,12 @@ private fun RemoteButton(
             disabledContainerColor = fill, disabledContentColor = Color(0xFF9AA9A4)
         )
     ) {
-        Icon(key.icon, key.label, Modifier.size(25.dp))
+        Icon(
+            key.icon, key.label, Modifier.size(25.dp),
+            tint = if (enabled && key == playback) androidx.compose.ui.graphics.lerp(
+                Color(0xFFE4F0EC), Mint, pulse.value
+            ) else LocalContentColor.current
+        )
     }
 }
 

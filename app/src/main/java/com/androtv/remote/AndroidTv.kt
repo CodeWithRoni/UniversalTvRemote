@@ -1,61 +1,45 @@
 package com.androtv.remote
 
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
+import android.content.Context
 import java.io.Closeable
 import java.net.InetSocketAddress
-import java.security.KeyPairGenerator
-import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
-import javax.security.auth.x500.X500Principal
 
-internal class AndroidTv {
+internal class AndroidTv(context: Context) {
     private val alias = "remote-client"
-    private val identity by lazy {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (!store.containsAlias(alias)) {
-            KeyPairGenerator.getInstance("RSA", "AndroidKeyStore").apply {
-                initialize(
-                    KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_DECRYPT)
-                        .setKeySize(2048)
-                        .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
-                        .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_PKCS1)
-                        .setCertificateSubject(X500Principal("CN=Universal TV Remote"))
-                        .build()
-                )
-                generateKeyPair()
-            }
-        }
-        store.getEntry(alias, null) as KeyStore.PrivateKeyEntry
-    }
+    private val identity by lazy { TlsIdentity.load(context) }
 
     private fun socket(host: String, port: Int, pin: ByteArray?): SSLSocket {
-        // TLS 1.2 allows the TV to authenticate the Keystore RSA key using PKCS#1.
-        // Some newer TVs require TLS 1.3, so retry with the platform defaults.
         return try {
-            openSocket(host, port, pin, tls12Only = true)
-        } catch (exception: SSLHandshakeException) {
             openSocket(host, port, pin, tls12Only = false)
+        } catch (firstFailure: SSLHandshakeException) {
+            try {
+                openSocket(host, port, pin, tls12Only = true)
+            } catch (fallbackFailure: java.io.IOException) {
+                firstFailure.addSuppressed(fallbackFailure)
+                throw firstFailure
+            }
         }
     }
 
     private fun openSocket(host: String, port: Int, pin: ByteArray?, tls12Only: Boolean): SSLSocket {
+        val credentials = identity
         val manager = object : X509ExtendedKeyManager() {
             override fun getClientAliases(type: String?, issuers: Array<out java.security.Principal>?) = arrayOf(alias)
             override fun getServerAliases(type: String?, issuers: Array<out java.security.Principal>?) = null
             override fun chooseClientAlias(types: Array<out String>?, issuers: Array<out java.security.Principal>?, socket: java.net.Socket?) = alias
             override fun chooseServerAlias(type: String?, issuers: Array<out java.security.Principal>?, socket: java.net.Socket?) = null
-            override fun getPrivateKey(name: String?) = identity.privateKey
-            override fun getCertificateChain(name: String?) = arrayOf(identity.certificate as X509Certificate)
+            override fun getPrivateKey(name: String?) = credentials.privateKey
+            override fun getCertificateChain(name: String?) = arrayOf(credentials.certificate as X509Certificate)
         }
         val trust = object : X509TrustManager {
             override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
@@ -87,23 +71,41 @@ internal class AndroidTv {
     }
 
     fun beginPairing(host: String): Pairing {
-        val channel = socket(host, 6467, null)
+        return try {
+            startPairing(host, tls12Only = false)
+        } catch (firstFailure: SSLException) {
+            // TLS 1.3 peers can report certificate rejection during the first application read.
+            try {
+                startPairing(host, tls12Only = true)
+            } catch (fallbackFailure: java.io.IOException) {
+                fallbackFailure.addSuppressed(firstFailure)
+                throw fallbackFailure
+            }
+        }
+    }
+
+    private fun startPairing(host: String, tls12Only: Boolean): Pairing {
+        val channel = openSocket(host, 6467, null, tls12Only)
         try {
             val encoding = Wire.number(1, 3) + Wire.number(2, 6)
             exchange(channel, 10, Wire.string(1, "atvremote") + Wire.string(2, "Universal TV Remote"), 11)
             exchange(channel, 20, Wire.data(1, encoding) + Wire.number(3, 1), 20)
             exchange(channel, 30, Wire.data(1, encoding) + Wire.number(2, 1), 31)
-            return Pairing(channel)
+            val peer = channel.session.peerCertificates.first() as X509Certificate
+            return Pairing(channel, peer, tls12Only)
         } catch (exception: Exception) {
-            channel.close()
+            runCatching { channel.close() }
             throw exception
         }
     }
 
-    inner class Pairing(private val channel: SSLSocket) : Closeable {
+    inner class Pairing(
+        private val channel: SSLSocket,
+        private val tv: X509Certificate,
+        val tls12Only: Boolean
+    ) : Closeable {
         fun confirm(code: String): ByteArray {
             require(code.matches(Regex("[0-9a-fA-F]{6}"))) { "Enter the six characters shown on the TV." }
-            val tv = channel.session.peerCertificates.first() as X509Certificate
             val clientKey = identity.certificate.publicKey as RSAPublicKey
             val tvKey = tv.publicKey as RSAPublicKey
             val digest = MessageDigest.getInstance("SHA-256")
@@ -121,7 +123,8 @@ internal class AndroidTv {
         override fun close() = channel.close()
     }
 
-    fun connect(host: String, pin: ByteArray) = Session(socket(host, 6466, pin))
+    fun connect(host: String, pin: ByteArray, tls12Only: Boolean) =
+        Session(if (tls12Only) openSocket(host, 6466, pin, true) else socket(host, 6466, pin))
 
     class Session(private val channel: SSLSocket) : Closeable {
         private var features = 1 or 2 or 32 or 64
