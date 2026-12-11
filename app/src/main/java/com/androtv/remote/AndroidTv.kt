@@ -127,7 +127,12 @@ internal class AndroidTv(context: Context) {
         Session(if (tls12Only) openSocket(host, 6466, pin, true) else socket(host, 6466, pin))
 
     class Session(private val channel: SSLSocket) : Closeable {
-        private var features = 1 or 2 or 32 or 64
+        private val appLinkFeature = 1 shl 9
+        private val imeFeature = 1 shl 2
+        private var features = 1 or 2 or 32 or 64 or appLinkFeature or imeFeature
+        val canType: Boolean get() = features and imeFeature != 0
+        @Volatile private var imeCounters = Pair(0, 0)
+        val canLaunchApps: Boolean get() = features and appLinkFeature != 0
         private val output by lazy { channel.outputStream }
         private val input by lazy { channel.inputStream }
 
@@ -147,6 +152,22 @@ internal class AndroidTv(context: Context) {
                     }
                     2 in fields -> send(2, Wire.number(1, features))
                     8 in fields -> send(9, Wire.number(1, (nested(fields, 8)[1] as? Int) ?: 0))
+                    20 in fields -> {
+                        val input = nested(fields, 20)
+                        val app = (input[1] as? ByteArray)?.let(Wire::fields)
+                        val field = (input[2] as? ByteArray)?.let(Wire::fields)
+                        val counters = imeCounters
+                        imeCounters = Pair(app?.get(1) as? Int ?: counters.first, field?.get(1) as? Int ?: counters.second)
+                    }
+                    22 in fields -> {
+                        val field = (nested(fields, 22)[2] as? ByteArray)?.let(Wire::fields)
+                        (field?.get(1) as? Int)?.let { imeCounters = Pair(imeCounters.first, it) }
+                    }
+                    21 in fields -> {
+                        val batch = nested(fields, 21)
+                        val counters = imeCounters
+                        imeCounters = Pair(batch[1] as? Int ?: counters.first, batch[2] as? Int ?: counters.second)
+                    }
                     40 in fields && !ready -> {
                         ready = true
                         channel.soTimeout = 95000
@@ -157,6 +178,19 @@ internal class AndroidTv(context: Context) {
         }
 
         fun key(code: Int) = send(10, Wire.number(1, code) + Wire.number(2, 3))
+
+        fun type(text: String) {
+            check(canType)
+            val (app, field) = imeCounters
+            val value = Wire.number(1, text.length) + Wire.number(2, text.length) + Wire.string(3, text)
+            val edit = Wire.number(1, 1) + Wire.data(2, value)
+            send(21, Wire.number(1, app) + Wire.number(2, field) + Wire.data(3, edit))
+        }
+
+        fun launchApp(link: String) {
+            check(canLaunchApps) { "TV does not support opening app links" }
+            send(90, Wire.string(1, link))
+        }
 
         @Synchronized private fun send(field: Int, message: ByteArray) {
             Wire.write(output, Wire.data(field, message))
