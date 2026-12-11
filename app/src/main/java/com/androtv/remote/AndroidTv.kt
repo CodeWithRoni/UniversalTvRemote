@@ -11,6 +11,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
@@ -38,6 +39,16 @@ internal class AndroidTv {
     }
 
     private fun socket(host: String, port: Int, pin: ByteArray?): SSLSocket {
+        // TLS 1.2 allows the TV to authenticate the Keystore RSA key using PKCS#1.
+        // Some newer TVs require TLS 1.3, so retry with the platform defaults.
+        return try {
+            openSocket(host, port, pin, tls12Only = true)
+        } catch (exception: SSLHandshakeException) {
+            openSocket(host, port, pin, tls12Only = false)
+        }
+    }
+
+    private fun openSocket(host: String, port: Int, pin: ByteArray?, tls12Only: Boolean): SSLSocket {
         val manager = object : X509ExtendedKeyManager() {
             override fun getClientAliases(type: String?, issuers: Array<out java.security.Principal>?) = arrayOf(alias)
             override fun getServerAliases(type: String?, issuers: Array<out java.security.Principal>?) = null
@@ -65,10 +76,11 @@ internal class AndroidTv {
         return (context.socketFactory.createSocket() as SSLSocket).also {
             try {
                 it.connect(InetSocketAddress(host, port), 4000)
-                it.soTimeout = 5000
+                it.soTimeout = 10000
+                if (tls12Only) it.enabledProtocols = arrayOf("TLSv1.2")
                 it.startHandshake()
             } catch (exception: Exception) {
-                it.close()
+                runCatching { it.close() }
                 throw exception
             }
         }
@@ -156,8 +168,12 @@ internal class AndroidTv {
         val request = Wire.number(1, 2) + Wire.number(2, 200) + Wire.data(field, payload)
         Wire.write(channel.outputStream, request)
         val response = Wire.fields(Wire.read(channel.inputStream))
-        check(response[2] == 200 && expected in response) { "The TV declined pairing. Start pairing again." }
+        if (response[2] != 200 || expected !in response) {
+            throw PairingProtocolException("TV pairing response ${response[2] ?: "missing"} at step $field.")
+        }
     }
+
+    class PairingProtocolException(message: String) : java.io.IOException(message)
 
     private fun fingerprint(certificate: X509Certificate) =
         MessageDigest.getInstance("SHA-256").digest(certificate.publicKey.encoded)
