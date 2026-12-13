@@ -104,7 +104,7 @@ class MainActivity : ComponentActivity() {
                 onSurface = Color(0xFFE4F0EC), onSurfaceVariant = Muted,
                 secondaryContainer = Control, onSecondaryContainer = Color(0xFFE4F0EC)
             )) {
-                RemoteScreen(applicationContext, ::finish, sharedLink) { sharedLink = null }
+                RemoteScreen(applicationContext, lifecycle, { moveTaskToBack(true) }, sharedLink) { sharedLink = null }
             }
         }
     }
@@ -141,7 +141,7 @@ private val streamingApps = listOf(
 )
 
 @Composable
-private fun RemoteScreen(context: Context, closeRemote: () -> Unit, sharedLink: String?, clearSharedLink: () -> Unit) {
+private fun RemoteScreen(context: Context, lifecycle: androidx.lifecycle.Lifecycle, minimizeRemote: () -> Unit, sharedLink: String?, clearSharedLink: () -> Unit) {
     val prefs = remember { context.getSharedPreferences("tvs-v3", Context.MODE_PRIVATE) }
     val settings = remember { context.getSharedPreferences("remote-settings", Context.MODE_PRIVATE) }
     val remote = remember { AndroidTv(context) }
@@ -195,7 +195,16 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit, sharedLink: 
         operation = scope.launch {
             var connection: AndroidTv.Session? = null
             try {
-                withContext(Dispatchers.IO) { connection = remote.connect(address, pin, tls12Only) }
+                for (attempt in 1..3) {
+                    try {
+                        withContext(Dispatchers.IO) { connection = remote.connect(address, pin, tls12Only) }
+                        break
+                    } catch (failure: java.io.IOException) {
+                        if (failure is javax.net.ssl.SSLHandshakeException || attempt == 3) throw failure
+                        status = "Reconnecting…"
+                        delay(attempt * 750L)
+                    }
+                }
                 val connected = checkNotNull(connection)
                 session = connected
                 withContext(Dispatchers.IO) {
@@ -225,7 +234,7 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit, sharedLink: 
                     "Connection ended. Check that your TV is on and on the same network."
                 }
             } finally {
-                runCatching { connection?.close() }
+                withContext(NonCancellable + Dispatchers.IO) { runCatching { connection?.close() } }
                 if (session === connection) session = null
                 ready = false
                 showPause = false
@@ -246,9 +255,11 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit, sharedLink: 
         showPause = false
         val previous = operation
         operation = scope.launch {
-            session?.close()
+            withContext(Dispatchers.IO) {
+                runCatching { session?.close() }
+                runCatching { pairing?.close() }
+            }
             previous?.cancelAndJoin()
-            if (pairing != null) pairing?.close()
             pairing = null
             host = address
             label = if (name == address) settings.getString("name:$address", name) ?: name else name
@@ -396,18 +407,30 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit, sharedLink: 
         }
     }
 
-    LaunchedEffect(Unit) {
-        val last = settings.getString("last-tv", null) ?: saved.singleOrNull()
+    fun reconnectSavedTv() {
+        val last = settings.getString("last-tv", null) ?: saved.singleOrNull() ?: return
         val platform = TvPlatform.entries.firstOrNull { it.name == settings.getString("last-platform", null) }
             ?: TvPlatform.ANDROID
-        if (last != null) {
-            if (platform == TvPlatform.ANDROID && prefs.contains(last)) {
-                select(last, settings.getString("name:$last", last) ?: last, false)
-            } else if (platform != TvPlatform.ANDROID) {
-                selectExtra(platform, last, configureIr = false)
-            }
+        if (platform == TvPlatform.ANDROID && prefs.contains(last)) {
+            select(last, settings.getString("name:$last", last) ?: last, false)
+        } else if (platform != TvPlatform.ANDROID) {
+            selectExtra(platform, last, configureIr = false)
         }
     }
+
+    val reconnect by rememberUpdatedState { reconnectSavedTv() }
+    DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_START &&
+                !ready && !busy && pairing == null && !picker && !platformPicker
+            ) {
+                reconnect()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(sharedLink) {
         if (sharedLink != null && !ready && !busy && host.isBlank() && saved.isEmpty()) picker = true
     }
@@ -438,8 +461,8 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit, sharedLink: 
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FilledTonalIconButton(onClick = closeRemote, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = "Close remote")
+                        FilledTonalIconButton(onClick = minimizeRemote, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Minimize remote")
                         }
                         FilledTonalButton(
                             onClick = { picker = true },
@@ -464,6 +487,9 @@ private fun RemoteScreen(context: Context, closeRemote: () -> Unit, sharedLink: 
                     }
                     Spacer(Modifier.height(if (compact) 4.dp else 7.dp))
                     ConnectionStatus(status, ready, busy)
+                    if (!ready && !busy && pairing == null && settings.contains("last-tv")) {
+                        TextButton(onClick = ::reconnectSavedTv) { Text("Reconnect") }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(enabled = ready && keyboardEnabled, onClick = { typing = true }) {
                             Text("Keyboard")
